@@ -8,3 +8,8 @@ trade-default: false
 delete-shops-on-rent-end: true
 #Automatically delete QuickShop shops inside a residence when the residence is deleted.
 delete-shops-on-residence-delete: false
+#Messages shown when a residence is frozen in an active Residence auction.
+messages:
+  auction-locked-create: "&c此領地目前正在拍賣中，已凍結禁止建立商店。"
+  auction-locked-trade: "&c此領地目前正在拍賣中，已鎖定禁止商店交易。"
+  auction-locked-delete: "&c此領地目前正在拍賣中，已鎖定禁止刪除商店。"

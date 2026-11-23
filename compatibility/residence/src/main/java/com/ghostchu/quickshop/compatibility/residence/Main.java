@@ -13,8 +13,10 @@ import com.bekvon.bukkit.residence.protection.ClaimedResidence;
 import com.bekvon.bukkit.residence.protection.FlagPermissions;
 import com.ghostchu.quickshop.api.event.economy.ShopPurchaseEvent;
 import com.ghostchu.quickshop.api.event.management.ShopCreateEvent;
+import com.ghostchu.quickshop.api.event.management.ShopDeleteEvent;
 import com.ghostchu.quickshop.api.event.management.ShopPermissionCheckEvent;
 import com.ghostchu.quickshop.api.shop.Shop;
+import com.ghostchu.quickshop.api.shop.permission.BuiltInShopPermission;
 import com.ghostchu.quickshop.compatibility.CompatibilityModule;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -24,6 +26,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.plugin.Plugin;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -32,10 +35,16 @@ public final class Main extends CompatibilityModule {
 
   private static final String CREATE_FLAG = "quickshop-create";
   private static final String TRADE_FLAG = "quickshop-trade";
+  private static final String REMOVE_FLAG = "quickshop-remove";
   private boolean whitelist;
   private boolean defaultTrade;
   private boolean deleteShopsOnRentEnd;
   private boolean deleteShopsOnResidenceDelete;
+  private String msgAuctionLockedCreate;
+  private String msgAuctionLockedTrade;
+  private String msgAuctionLockedDelete;
+  private volatile Method auctionCheckMethod;
+  private volatile boolean auctionCheckResolved;
 
   @Override
   public void init() {
@@ -56,9 +65,47 @@ public final class Main extends CompatibilityModule {
     defaultTrade = getConfig().getBoolean("trade-default", false);
     deleteShopsOnRentEnd = getConfig().getBoolean("delete-shops-on-rent-end", true);
     deleteShopsOnResidenceDelete = getConfig().getBoolean("delete-shops-on-residence-delete", false);
+    msgAuctionLockedCreate = colorize(getConfig().getString("messages.auction-locked-create", "&c此領地目前正在拍賣中，已凍結禁止建立商店。"));
+    msgAuctionLockedTrade = colorize(getConfig().getString("messages.auction-locked-trade", "&c此領地目前正在拍賣中，已鎖定禁止商店交易。"));
+    msgAuctionLockedDelete = colorize(getConfig().getString("messages.auction-locked-delete", "&c此領地目前正在拍賣中，已鎖定禁止刪除商店。"));
 
     FlagPermissions.addFlag(CREATE_FLAG);
     FlagPermissions.addFlag(TRADE_FLAG);
+    FlagPermissions.addFlag(REMOVE_FLAG);
+  }
+
+  private static String colorize(final String raw) {
+    return raw == null ? "" : org.bukkit.ChatColor.translateAlternateColorCodes('&', raw);
+  }
+
+  /**
+   * 透過反射查詢 Residence 是否正處於進行中（ACTIVE）拍賣狀態，保持對舊版 Residence 的二進位相容性。
+   */
+  private boolean isResidenceInAuction(final ClaimedResidence residence) {
+    if (residence == null) {
+      return false;
+    }
+    final Residence inst = Residence.getInstance();
+    if (inst == null) {
+      return false;
+    }
+    if (!auctionCheckResolved) {
+      try {
+        auctionCheckMethod = inst.getClass().getMethod("isResidenceInAuction", ClaimedResidence.class);
+      } catch (NoSuchMethodException ignored) {
+        auctionCheckMethod = null;
+      }
+      auctionCheckResolved = true;
+    }
+    if (auctionCheckMethod == null) {
+      return false;
+    }
+    try {
+      final Object result = auctionCheckMethod.invoke(inst, residence);
+      return Boolean.TRUE.equals(result);
+    } catch (Throwable ignored) {
+      return false;
+    }
   }
 
   @EventHandler(ignoreCancelled = true)
@@ -84,6 +131,10 @@ public final class Main extends CompatibilityModule {
       if(whitelist) {
         event.setCancelled(true, getApi().getTextManager().of(event.user(), "addon.residence.you-cannot-create-shop-in-wildness").forLocale());
       }
+      return;
+    }
+    if(isResidenceInAuction(residence)) {
+      event.setCancelled(true, msgAuctionLockedCreate);
       return;
     }
     event.user().getBukkitPlayer().ifPresent(player->{
@@ -130,6 +181,10 @@ public final class Main extends CompatibilityModule {
     if(residence == null) {
       return;
     }
+    if(isResidenceInAuction(residence)) {
+      event.setCancelled(true, msgAuctionLockedTrade);
+      return;
+    }
     event.getPurchaser().getBukkitPlayer().ifPresent(player->{
       if(!hasFlag(residence, shopLoc, player, TRADE_FLAG, defaultTrade)) {
         event.setCancelled(true, getApi().getTextManager().of(player, "addon.residence.trade-flag-denied").forLocale());
@@ -137,21 +192,60 @@ public final class Main extends CompatibilityModule {
     });
   }
 
-  @EventHandler(ignoreCancelled = true)
-  public void permissionOverride(final ShopPermissionCheckEvent event) {
-
-    if(!getConfig().getBoolean("allow-permission-override") || event.shop().isEmpty()) {
+  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+  public void onShopDelete(final ShopDeleteEvent event) {
+    if (!event.phase().cancellable() || event.shop().isEmpty()) {
       return;
     }
     final Location shopLoc = event.shop().get().bukkitLocation();
+    final ClaimedResidence residence = ResidenceApi.getResidenceManager().getByLoc(shopLoc);
+    if (residence != null && isResidenceInAuction(residence)) {
+      event.setCancelled(true, msgAuctionLockedDelete);
+    }
+  }
 
+  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+  public void permissionOverride(final ShopPermissionCheckEvent event) {
 
+    if(event.shop().isEmpty()) {
+      return;
+    }
+    final Location shopLoc = event.shop().get().bukkitLocation();
     final ClaimedResidence residence = ResidenceApi.getResidenceManager().getByLoc(shopLoc);
     if(residence == null) {
       return;
     }
-    if(residence.getOwnerUUID().equals(event.playerUUID())) {
+    // 領地處於 ACTIVE 拍賣期間：全面凍結商店刪除、修改與庫存操作（包含原店主）
+    if (isResidenceInAuction(residence)) {
+      final String node = event.permissionNode();
+      if (BuiltInShopPermission.DELETE.getRawNode().equals(node)
+          || BuiltInShopPermission.ACCESS_INVENTORY.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_PRICE.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_ITEM.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_SHOPTYPE.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_SHOP_STATE.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_STACK_AMOUNT.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_CURRENCY.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_NAME.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_BENEFIT.getRawNode().equals(node)
+          || BuiltInShopPermission.SET_SIGN_TYPE.getRawNode().equals(node)
+          || BuiltInShopPermission.OWNERSHIP_TRANSFER.getRawNode().equals(node)
+          || BuiltInShopPermission.MANAGEMENT_PERMISSION.getRawNode().equals(node)
+          || BuiltInShopPermission.TOGGLE_DISPLAY.getRawNode().equals(node)) {
+        event.hasPermission(false);
+      }
+      return;
+    }
+    if(getConfig().getBoolean("allow-permission-override") && residence.getOwnerUUID().equals(event.playerUUID())) {
       event.hasPermission(true);
+      return;
+    }
+    // 擁有 quickshop-remove 領地旗標時，僅放行刪除商店權限（不放行修改價格、商品或存取庫存）
+    if(BuiltInShopPermission.DELETE.getRawNode().equals(event.permissionNode())) {
+      final Player player = Bukkit.getPlayer(event.playerUUID());
+      if(player != null && hasFlag(residence, shopLoc, player, REMOVE_FLAG, false)) {
+        event.hasPermission(true);
+      }
     }
   }
 
