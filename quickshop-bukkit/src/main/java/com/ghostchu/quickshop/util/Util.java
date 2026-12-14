@@ -23,6 +23,7 @@ import com.ghostchu.quickshop.shop.SimpleInfo;
 import com.ghostchu.quickshop.shop.display.AbstractDisplayItem;
 import com.ghostchu.quickshop.util.logger.Log;
 import dev.dejvokep.boostedyaml.route.Route;
+import io.papermc.paper.datacomponent.DataComponentTypes;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -979,9 +980,18 @@ public class Util {
       }
     }
 
-    if(usePotionForPotionItem() && meta instanceof PotionMeta) {
+    if(meta instanceof PotionMeta) {
 
-      return getFirstPotionEffectName(itemStack, locale);
+      if(usePotionForPotionItem()) {
+        final Component effectName = getFirstPotionEffectName(itemStack, locale);
+        if(effectName != null) {
+          return effectName;
+        }
+      }
+      try {
+        return itemStack.effectiveName().color(null);
+      } catch(final NoSuchMethodError ignored) {
+      }
     }
 
     if(useSongForDiscItem() && MaterialTags.MUSIC_DISCS.isTagged(itemStack.getType())) {
@@ -1175,7 +1185,7 @@ public class Util {
 
       name = name.append(Component.text(" " + RomanNumber.toRoman(effect.getAmplifier() + 1)));
 
-      name = name.append(Component.text(" " + formatDuration(effect)));
+      name = name.append(Component.text(" " + formatDuration(effect, item)));
 
       if(item.getType() == Material.SPLASH_POTION) {
 
@@ -1210,12 +1220,30 @@ public class Util {
 
   public static String formatDuration(final PotionEffect effect) {
 
+    return formatDuration(effect, null);
+  }
+
+  @SuppressWarnings("UnstableApiUsage")
+  public static String formatDuration(final PotionEffect effect, final @Nullable ItemStack itemStack) {
+
     if(effect.isInfinite()) {
 
       return "∞";
     }
 
-    final int totalSeconds = effect.getDuration() / 20;
+    float durationScale = 1.0F;
+    if(itemStack != null) {
+
+      try {
+        final Float scale = itemStack.getData(DataComponentTypes.POTION_DURATION_SCALE);
+        if(scale != null && Float.isFinite(scale)) {
+
+          durationScale = scale;
+        }
+      } catch(Throwable ignored) {}
+    }
+
+    final int totalSeconds = (int) (effect.getDuration() * durationScale) / 20;
     final int minutes = totalSeconds / 60;
     final int seconds = totalSeconds % 60;
 
@@ -1690,15 +1718,36 @@ public class Util {
    */
   public static boolean isOtherShopWithinHopperReach(@NotNull final Block b, @NotNull final Player p) {
 
-    final Block bshop = Util.getAttached(b);
-    if(bshop == null) {
-      return false;
+    Shop shopFacing = null;
+    final Block bshop = Util.getFacing(b);
+
+    if(bshop != null) {
+      shopFacing = plugin.getShopManager().getShopIncludeAttached(bshop.getLocation());
     }
-    Shop shop = plugin.getShopManager().getShopIncludeAttached(bshop.getLocation());
-    if(shop == null) {
-      shop = plugin.getShopManager().getShopIncludeAttached(bshop.getLocation().clone().add(0, 1, 0));
+    final Shop shopAbove = plugin.getShopManager().getShopIncludeAttached(b.getLocation().clone().add(0, 1, 0));
+
+    final boolean checkFacing = shopFacing != null && !shopFacing.playerAuthorize(p.getUniqueId(), BuiltInShopPermission.ACCESS_INVENTORY);
+    final boolean checkAbove = shopAbove != null && !shopAbove.playerAuthorize(p.getUniqueId(), BuiltInShopPermission.ACCESS_INVENTORY);
+
+    return checkFacing || checkAbove;
+  }
+
+  /**
+   * Fetches the block which the given block is facing
+   *
+   * @param b The block being inspected
+   *
+   * @return The block the given block is facing
+   */
+  @Nullable
+  public static Block getFacing(@NotNull final Block b) {
+
+    final BlockData blockData = b.getBlockData();
+    if(blockData instanceof Directional directional) {
+      return b.getRelative(directional.getFacing());
     }
-    return shop != null && !shop.playerAuthorize(p.getUniqueId(), BuiltInShopPermission.ACCESS_INVENTORY);
+    
+    return null;
   }
 
   /**
@@ -1849,11 +1898,7 @@ public class Util {
 
   public static boolean checkIfBungee() {
 
-    if(plugin.getConfig().getBoolean("proxy.force-bungeecord", false)) {
-      return true;
-    }
-
-    return Bukkit.getServer().spigot().getConfig().getBoolean("settings.bungeecord");
+    return plugin.getConfig().getBoolean("proxy.force-bungeecord", false);
   }
 
   public static void setPlugin(final QuickShop plugin) {
