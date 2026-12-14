@@ -5,46 +5,88 @@ import com.bekvon.bukkit.residence.api.ResidenceApi;
 import com.bekvon.bukkit.residence.containers.Flags;
 import com.bekvon.bukkit.residence.containers.ResAdmin;
 import com.bekvon.bukkit.residence.containers.ResidencePlayer;
-import com.bekvon.bukkit.residence.economy.rent.RentedLand;
 import com.bekvon.bukkit.residence.event.ResidenceDeleteEvent;
 import com.bekvon.bukkit.residence.event.ResidenceRentEvent;
 import com.bekvon.bukkit.residence.permissions.PermissionGroup;
 import com.bekvon.bukkit.residence.protection.ClaimedResidence;
 import com.bekvon.bukkit.residence.protection.FlagPermissions;
+import com.ghostchu.quickshop.QuickShop;
 import com.ghostchu.quickshop.api.event.economy.ShopPurchaseEvent;
 import com.ghostchu.quickshop.api.event.management.ShopCreateEvent;
 import com.ghostchu.quickshop.api.event.management.ShopDeleteEvent;
 import com.ghostchu.quickshop.api.event.management.ShopPermissionCheckEvent;
+import com.ghostchu.quickshop.api.event.settings.ShopSettingEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopCurrencyEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopDisplayEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopItemEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopNameEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopOwnerEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopPlayerGroupEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopPriceEvent;
+import com.ghostchu.quickshop.api.event.settings.type.ShopTypeEnhancedEvent;
 import com.ghostchu.quickshop.api.shop.Shop;
 import com.ghostchu.quickshop.api.shop.permission.BuiltInShopPermission;
+import com.ghostchu.quickshop.common.util.CommonUtil;
 import com.ghostchu.quickshop.compatibility.CompatibilityModule;
+import com.ghostchu.quickshop.obj.QUserImpl;
+import com.ghostchu.quickshop.util.Util;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
+import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.plugin.Plugin;
 
-import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.List;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class Main extends CompatibilityModule {
 
   private static final String CREATE_FLAG = "quickshop-create";
   private static final String TRADE_FLAG = "quickshop-trade";
   private static final String REMOVE_FLAG = "quickshop-remove";
+  private static final Set<String> AUCTION_LOCKED_NODES = Set.of(
+          BuiltInShopPermission.DELETE.getRawNode(),
+          BuiltInShopPermission.ACCESS_INVENTORY.getRawNode(),
+          BuiltInShopPermission.SET_PRICE.getRawNode(),
+          BuiltInShopPermission.SET_ITEM.getRawNode(),
+          BuiltInShopPermission.SET_SHOPTYPE.getRawNode(),
+          BuiltInShopPermission.SET_SHOP_STATE.getRawNode(),
+          BuiltInShopPermission.SET_STACK_AMOUNT.getRawNode(),
+          BuiltInShopPermission.SET_CURRENCY.getRawNode(),
+          BuiltInShopPermission.SET_NAME.getRawNode(),
+          BuiltInShopPermission.SET_BENEFIT.getRawNode(),
+          BuiltInShopPermission.SET_SIGN_TYPE.getRawNode(),
+          BuiltInShopPermission.OWNERSHIP_TRANSFER.getRawNode(),
+          BuiltInShopPermission.MANAGEMENT_PERMISSION.getRawNode(),
+          BuiltInShopPermission.TOGGLE_DISPLAY.getRawNode());
+  private static final Set<Class<?>> AUCTION_LOCKED_SETTINGS = Set.of(
+          ShopPriceEvent.class, ShopItemEvent.class, ShopTypeEnhancedEvent.class, ShopOwnerEvent.class,
+          ShopNameEvent.class, ShopCurrencyEvent.class, ShopPlayerGroupEvent.class, ShopDisplayEvent.class);
   private boolean whitelist;
   private boolean defaultTrade;
-  private boolean deleteShopsOnRentEnd;
-  private boolean deleteShopsOnResidenceDelete;
+  private boolean allowPermissionOverride;
+  private boolean removeFlagEnabled;
   private String msgAuctionLockedCreate;
   private String msgAuctionLockedTrade;
+  private String msgAuctionLockedModify;
   private String msgAuctionLockedDelete;
-  private volatile Method auctionCheckMethod;
+  private volatile MethodHandle auctionCheck;
   private volatile boolean auctionCheckResolved;
+  private boolean deleteShopsOnRentEnd;
+  private boolean deleteShopsOnResidenceDelete;
+  /**
+   * Locations of shops already queued for deletion, so overlapping Residence events
+   * (a parent residence and its subzones) never delete or refund the same shop twice.
+   */
+  private final Set<Location> pendingDeletions = ConcurrentHashMap.newKeySet();
 
   @Override
   public void init() {
@@ -63,49 +105,75 @@ public final class Main extends CompatibilityModule {
 
     whitelist = getConfig().getBoolean("whitelist-mode");
     defaultTrade = getConfig().getBoolean("trade-default", false);
-    deleteShopsOnRentEnd = getConfig().getBoolean("delete-shops-on-rent-end", true);
-    deleteShopsOnResidenceDelete = getConfig().getBoolean("delete-shops-on-residence-delete", false);
+    allowPermissionOverride = getConfig().getBoolean("allow-permission-override");
+    removeFlagEnabled = getConfig().getBoolean("enable-remove-flag", true);
     msgAuctionLockedCreate = colorize(getConfig().getString("messages.auction-locked-create", "&c此領地目前正在拍賣中，已凍結禁止建立商店。"));
     msgAuctionLockedTrade = colorize(getConfig().getString("messages.auction-locked-trade", "&c此領地目前正在拍賣中，已鎖定禁止商店交易。"));
+    msgAuctionLockedModify = colorize(getConfig().getString("messages.auction-locked-modify", "&c此領地目前正在拍賣中，已鎖定禁止修改商店。"));
     msgAuctionLockedDelete = colorize(getConfig().getString("messages.auction-locked-delete", "&c此領地目前正在拍賣中，已鎖定禁止刪除商店。"));
+    deleteShopsOnRentEnd = getConfig().getBoolean("delete-shops-on-rent-end", true);
+    deleteShopsOnResidenceDelete = getConfig().getBoolean("delete-shops-on-residence-delete", false);
 
     FlagPermissions.addFlag(CREATE_FLAG);
     FlagPermissions.addFlag(TRADE_FLAG);
-    FlagPermissions.addFlag(REMOVE_FLAG);
+    if(removeFlagEnabled) {
+      FlagPermissions.addFlag(REMOVE_FLAG);
+    }
   }
 
   private static String colorize(final String raw) {
+
     return raw == null ? "" : org.bukkit.ChatColor.translateAlternateColorCodes('&', raw);
   }
 
   /**
-   * 透過反射查詢 Residence 是否正處於進行中（ACTIVE）拍賣狀態，保持對舊版 Residence 的二進位相容性。
+   * Whether the residence is in an ACTIVE auction.
+   * <p>
+   * Fork only: {@code Residence#isResidenceInAuction(ClaimedResidence)} exists only in the
+   * Lunluns-World Residence fork, official Residence has no auction system. The method is looked
+   * up with {@link MethodHandles.Lookup#findVirtual}, which (unlike {@link Class#getMethod}) does
+   * not resolve the types of Residence's other public methods, so a missing optional plugin such
+   * as WorldEdit cannot cause a {@link NoClassDefFoundError}. On official Residence this always
+   * returns {@code false}.
    */
   private boolean isResidenceInAuction(final ClaimedResidence residence) {
-    if (residence == null) {
+
+    if(residence == null) {
       return false;
     }
-    final Residence inst = Residence.getInstance();
-    if (inst == null) {
+    final Residence instance = Residence.getInstance();
+    if(instance == null) {
       return false;
     }
-    if (!auctionCheckResolved) {
+    if(!auctionCheckResolved) {
+      MethodHandle handle = null;
       try {
-        auctionCheckMethod = inst.getClass().getMethod("isResidenceInAuction", ClaimedResidence.class);
-      } catch (NoSuchMethodException ignored) {
-        auctionCheckMethod = null;
+        handle = MethodHandles.publicLookup().findVirtual(instance.getClass(), "isResidenceInAuction",
+                                                          MethodType.methodType(boolean.class, ClaimedResidence.class));
+      } catch(final NoSuchMethodException | IllegalAccessException | LinkageError ignored) {
+        // Official Residence: no auction system.
       }
+      auctionCheck = handle;
       auctionCheckResolved = true;
     }
-    if (auctionCheckMethod == null) {
+    final MethodHandle handle = auctionCheck;
+    if(handle == null) {
       return false;
     }
     try {
-      final Object result = auctionCheckMethod.invoke(inst, residence);
-      return Boolean.TRUE.equals(result);
-    } catch (Throwable ignored) {
+      return (boolean)handle.invoke(instance, residence);
+    } catch(final Throwable t) {
+      getLogger().warning("Failed to check the Residence auction state of '" + residence.getName() + "': " + t);
       return false;
     }
+  }
+
+  private boolean isInAuction(final Location location) {
+
+    if(location == null) {
+      return false;
+    }
+    return isResidenceInAuction(Residence.getInstance().getResidenceManager().getByLoc(location));
   }
 
   @EventHandler(ignoreCancelled = true)
@@ -193,55 +261,38 @@ public final class Main extends CompatibilityModule {
   }
 
   @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-  public void onShopDelete(final ShopDeleteEvent event) {
-    if (!event.phase().cancellable() || event.shop().isEmpty()) {
-      return;
-    }
-    final Location shopLoc = event.shop().get().bukkitLocation();
-    final ClaimedResidence residence = ResidenceApi.getResidenceManager().getByLoc(shopLoc);
-    if (residence != null && isResidenceInAuction(residence)) {
-      event.setCancelled(true, msgAuctionLockedDelete);
-    }
-  }
-
-  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
   public void permissionOverride(final ShopPermissionCheckEvent event) {
 
     if(event.shop().isEmpty()) {
       return;
     }
-    final Location shopLoc = event.shop().get().bukkitLocation();
+    final Shop shop = event.shop().get();
+    final Location shopLoc = shop.bukkitLocation();
     final ClaimedResidence residence = ResidenceApi.getResidenceManager().getByLoc(shopLoc);
     if(residence == null) {
       return;
     }
-    // 領地處於 ACTIVE 拍賣期間：全面凍結商店刪除、修改與庫存操作（包含原店主）
-    if (isResidenceInAuction(residence)) {
-      final String node = event.permissionNode();
-      if (BuiltInShopPermission.DELETE.getRawNode().equals(node)
-          || BuiltInShopPermission.ACCESS_INVENTORY.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_PRICE.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_ITEM.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_SHOPTYPE.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_SHOP_STATE.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_STACK_AMOUNT.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_CURRENCY.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_NAME.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_BENEFIT.getRawNode().equals(node)
-          || BuiltInShopPermission.SET_SIGN_TYPE.getRawNode().equals(node)
-          || BuiltInShopPermission.OWNERSHIP_TRANSFER.getRawNode().equals(node)
-          || BuiltInShopPermission.MANAGEMENT_PERMISSION.getRawNode().equals(node)
-          || BuiltInShopPermission.TOGGLE_DISPLAY.getRawNode().equals(node)) {
+    final boolean quickShopNode = event.pluginNamespace().equals(QuickShop.getInstance().getJavaPlugin().getName());
+    // Auction freeze for staff and other non-owners. The shop owner never reaches this event
+    // (ContainerShop#playerAuthorize returns early), see the setting and delete handlers below.
+    if(isResidenceInAuction(residence)) {
+      if(quickShopNode && AUCTION_LOCKED_NODES.contains(event.permissionNode())) {
         event.hasPermission(false);
       }
       return;
     }
-    if(getConfig().getBoolean("allow-permission-override") && residence.getOwnerUUID().equals(event.playerUUID())) {
+    if(allowPermissionOverride && Objects.equals(residence.getOwnerUUID(), event.playerUUID())) {
       event.hasPermission(true);
       return;
     }
-    // 擁有 quickshop-remove 領地旗標時，僅放行刪除商店權限（不放行修改價格、商品或存取庫存）
-    if(BuiltInShopPermission.DELETE.getRawNode().equals(event.permissionNode())) {
+    // The quickshop-remove flag only grants deleting shops, not editing them or accessing their inventory.
+    // It never covers the residence owner's own shops, so a tenant cannot remove the landlord's shops.
+    if(removeFlagEnabled && quickShopNode
+       && BuiltInShopPermission.DELETE.getRawNode().equals(event.permissionNode())) {
+      final UUID shopOwner = shop.getOwner().getUniqueIdIfRealPlayer().orElse(null);
+      if(shopOwner != null && shopOwner.equals(residence.getOwnerUUID())) {
+        return;
+      }
       final Player player = Bukkit.getPlayer(event.playerUUID());
       if(player != null && hasFlag(residence, shopLoc, player, REMOVE_FLAG, false)) {
         event.hasPermission(true);
@@ -249,87 +300,157 @@ public final class Main extends CompatibilityModule {
     }
   }
 
+  /**
+   * Auction freeze for the shop owner: QuickShop fires these setting events in the cancellable
+   * MAIN phase for price, item, type, owner, name, currency, staff and display changes.
+   */
+  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+  public void onShopSetting(final ShopSettingEvent<?> event) {
+
+    if(!event.phase().cancellable() || !AUCTION_LOCKED_SETTINGS.contains(event.getClass())) {
+      return;
+    }
+    if(isInAuction(event.shop().bukkitLocation())) {
+      event.setCancelled(true, msgAuctionLockedModify);
+    }
+  }
+
+  /**
+   * Auction freeze for shop deletion by anyone, including the owner. Needs the Lunluns-World
+   * QuickShop-Hikari fork, where SimpleShopManager#deleteShop fires ShopDeleteEvent in the
+   * cancellable PRE_CANCELLABLE phase; upstream fires it in PRE, which cannot be cancelled.
+   */
+  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+  public void onShopDelete(final ShopDeleteEvent event) {
+
+    if(!event.phase().cancellable() || event.shop().isEmpty()) {
+      return;
+    }
+    if(isInAuction(event.shop().get().bukkitLocation())) {
+      event.setCancelled(true, msgAuctionLockedDelete);
+    }
+  }
+
+  /**
+   * QuickShop deletes a shop from a MONITOR BlockBreakEvent handler, so a cancelled deletion would
+   * leave a shop without its block. Stop breaking shop blocks and their signs during an auction instead.
+   */
+  @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+  public void onShopBlockBreak(final BlockBreakEvent event) {
+
+    final Location loc = event.getBlock().getLocation();
+    if(getApi().getShopManager().getShopIncludeAttached(loc) == null || !isInAuction(loc)) {
+      return;
+    }
+    event.setCancelled(true);
+    event.getPlayer().sendMessage(msgAuctionLockedDelete);
+  }
+
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
   public void onResidenceRentEnd(final ResidenceRentEvent event) {
-    if (!deleteShopsOnRentEnd) {
+
+    if(!deleteShopsOnRentEnd) {
       return;
     }
     final ResidenceRentEvent.RentEventType cause = event.getCause();
-    if (cause != ResidenceRentEvent.RentEventType.RENT_EXPIRE && cause != ResidenceRentEvent.RentEventType.UNRENTABLE) {
+    if(cause != ResidenceRentEvent.RentEventType.RENT_EXPIRE && cause != ResidenceRentEvent.RentEventType.UNRENTABLE) {
       return;
     }
-    final ClaimedResidence res = event.getResidence();
-    if (res == null || res.getName() == null || res.getWorldName() == null) {
+    final ClaimedResidence residence = event.getResidence();
+    if(residence == null || residence.getName() == null || residence.getWorldName() == null) {
       return;
     }
-    final String resName = res.getName();
-    final String worldName = res.getWorldName();
-    final UUID landlordUuid = res.getOwnerUUID();
-    final RentedLand rentedLand = res.getRentedLand();
-    final UUID formerRenterUuid = rentedLand != null ? rentedLand.getUniqueId() : null;
+    final String resName = residence.getName();
 
-    // Defer 1 tick: RENT_EXPIRE fires BEFORE Residence checks AutoPay renewal.
-    // Only delete shops if the residence is actually no longer rented by the former renter.
-    Bukkit.getGlobalRegionScheduler().runDelayed(this, task -> {
+    // RENT_EXPIRE fires before Residence tries to auto-renew, and UNRENTABLE fires before the rent
+    // is cleared, so check the outcome one tick later.
+    QuickShop.folia().getScheduler().runLater(()->{
       final ClaimedResidence live = Residence.getInstance().getResidenceManager().getByName(resName);
-      if (live == null) {
+      // Abort if the residence was removed or replaced, or if it is rented again (renewed or new tenant).
+      if(live != residence || live.isRented()) {
         return;
       }
-      if (live.isRented()) {
-        final RentedLand currentRent = live.getRentedLand();
-        if (currentRent != null && formerRenterUuid != null && formerRenterUuid.equals(currentRent.getUniqueId())) {
-          // AutoPay succeeded; renter still holds the residence
-          return;
-        }
-      }
-      final int removed = deleteShopsInResidence(live, worldName, landlordUuid, true,
-          "Residence: shop deleted because rent ended in " + resName);
-      if (removed > 0) {
-        getLogger().info("Removed " + removed + " QuickShop shop(s) in '" + resName + "' after rent ended.");
+      final int queued = deleteShopsInResidence(live, live.getOwnerUUID(), true,
+                                                "Residence: shop deleted because rent ended in " + resName);
+      if(queued > 0) {
+        getLogger().info("Queued deletion of " + queued + " shop(s) in residence '" + resName + "' after its rent ended.");
       }
     }, 1L);
   }
 
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
   public void onResidenceDelete(final ResidenceDeleteEvent event) {
-    if (!deleteShopsOnResidenceDelete) {
+
+    if(!deleteShopsOnResidenceDelete) {
       return;
     }
-    final ClaimedResidence res = event.getResidence();
-    if (res == null || res.getWorldName() == null) {
+    // A lease expiry is followed by ResidenceManager#removeResidence, which fires the event again.
+    if(event.getCause() == ResidenceDeleteEvent.DeleteCause.LEASE_EXPIRE) {
       return;
     }
-    final int removed = deleteShopsInResidence(res, res.getWorldName(), null, false,
-        "Residence: shop deleted because residence '" + res.getName() + "' was deleted");
-    if (removed > 0) {
-      getLogger().info("Removed " + removed + " QuickShop shop(s) because residence '" + res.getName() + "' was deleted.");
+    final ClaimedResidence residence = event.getResidence();
+    if(residence == null || residence.getName() == null || residence.getWorldName() == null) {
+      return;
     }
+    final String resName = residence.getName();
+
+    // Only act once the residence is really gone, in case another plugin vetoed the removal.
+    QuickShop.folia().getScheduler().runLater(()->{
+      if(Residence.getInstance().getResidenceManager().getByName(resName) == residence) {
+        return;
+      }
+      final int queued = deleteShopsInResidence(residence, null, false,
+                                                "Residence: shop deleted because residence '" + resName + "' was deleted");
+      if(queued > 0) {
+        getLogger().info("Queued deletion of " + queued + " shop(s) because residence '" + resName + "' was deleted.");
+      }
+    }, 1L);
   }
 
-  private int deleteShopsInResidence(final ClaimedResidence residence, final String worldName, final UUID preserveOwnerUuid,
-      final boolean exactResidenceMatch, final String reason) {
-    final List<Shop> worldShops = new ArrayList<>(getApi().getShopManager().getShopsInWorld(worldName));
+  /**
+   * Queues deletion of the shops inside a residence.
+   *
+   * @param residence           the residence
+   * @param preserveOwner       shops owned by this player are kept, may be null
+   * @param exactResidenceMatch only delete shops whose deepest residence is this residence, so shops in
+   *                            separately managed subzones are kept
+   * @param reason              the reason written to the shop removal log
+   *
+   * @return the number of shops queued for deletion
+   */
+  private int deleteShopsInResidence(final ClaimedResidence residence, final UUID preserveOwner,
+                                     final boolean exactResidenceMatch, final String reason) {
+
     int count = 0;
-    for (final Shop shop : worldShops) {
+    for(final Shop shop : getApi().getShopManager().getShopsInWorld(residence.getWorldName())) {
       final Location loc = shop.bukkitLocation();
-      if (loc == null || !residence.containsLoc(loc)) {
+      if(loc == null || loc.getWorld() == null || !residence.containsLoc(loc)) {
         continue;
       }
-      if (exactResidenceMatch) {
-        // Do not accidentally delete shops inside a separately-managed subzone when a parent residence unrents
+      if(exactResidenceMatch) {
         final ClaimedResidence deepest = Residence.getInstance().getResidenceManager().getByLoc(loc);
-        if (deepest == null || !deepest.getName().equalsIgnoreCase(residence.getName())) {
+        if(deepest != residence) {
           continue;
         }
       }
-      if (preserveOwnerUuid != null) {
-        final UUID shopOwner = shop.getOwner().getUniqueIdIfRealPlayer().orElse(null);
-        if (preserveOwnerUuid.equals(shopOwner)) {
-          continue;
-        }
+      if(preserveOwner != null && preserveOwner.equals(shop.getOwner().getUniqueIdIfRealPlayer().orElse(null))) {
+        continue;
       }
-      recordDeletion(null, shop, reason);
-      Bukkit.getRegionScheduler().run(this, loc, task -> getApi().getShopManager().deleteShop(shop));
+      if(!pendingDeletions.add(loc)) {
+        continue;
+      }
+      Util.regionThread(loc, ()->{
+        try {
+          // The shop may have been removed or replaced since it was queued.
+          if(getApi().getShopManager().getShop(loc, true) != shop) {
+            return;
+          }
+          recordDeletion(QUserImpl.createFullFilled(CommonUtil.getNilUniqueId(), "Residence", false), shop, reason);
+          getApi().getShopManager().deleteShop(shop);
+        } finally {
+          pendingDeletions.remove(loc);
+        }
+      });
       count++;
     }
     return count;

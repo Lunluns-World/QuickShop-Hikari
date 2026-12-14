@@ -1458,7 +1458,8 @@ public class SimpleShopManager extends AbstractShopManager implements ShopManage
     }
 
     inDeletion.add(shop.getShopId());
-    ShopDeleteEvent shopDeleteEvent = new ShopDeleteEvent(shop, false);
+    // PRE_CANCELLABLE so that a listener can actually cancel the deletion (PRE cannot be cancelled).
+    ShopDeleteEvent shopDeleteEvent = new ShopDeleteEvent(Phase.PRE_CANCELLABLE, shop, false);
     if(shopDeleteEvent.callCancellableEvent()) {
       inDeletion.remove(shop.getShopId());
       Log.debug("Shop delete was cancelled by 3rd-party plugin");
